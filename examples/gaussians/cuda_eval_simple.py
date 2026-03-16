@@ -200,7 +200,7 @@ if __name__ == "__main__":
         aperture_radius=W/4,
         waist=2e-8
     )
-    print(rays_in.x.size)
+    print(f"number of rays: {rays_in.x.size}")
     rays_in = rays_in.to_vector()
 
     r, dr, amp, pathlength, Q_inv, k = _prepare_gaussian_params(rays_in)
@@ -212,4 +212,4 @@ if __name__ == "__main__":
     t0 = time.time()
     evaluate_gaussians_cuda_gpu_kernel_wrapper_opt(rays_in, grid)
     t1 = time.time()
-    print(t1-t0)
+    print(f"time w/ transfers: {t1-t0}")

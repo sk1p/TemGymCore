@@ -153,7 +153,7 @@ _OPT_TPB_PIX  = 128
 
 
 @cuda.jit(cache=True, fastmath=True, lineinfo=True)
-def _beam_field_cuda_opt(x_det, y_det, rays, k, out_r, out_i):
+def _beam_field_cuda_opt(x_det, y_det, rays, out_r, out_i):
     pix_idx, beam_block_idx = cuda.grid(2)
     # loc_beam_block = cuda.threadIdx.y  -> always zero
     # loc_pix  = cuda.threadIdx.x  # fast idx
@@ -173,21 +173,21 @@ def _beam_field_cuda_opt(x_det, y_det, rays, k, out_r, out_i):
             linear = dx * ray['dr'][0] + dy * ray['dr'][1]
 
             quad_r = (
-                ray['Qi_r'][0, 0] * dx * dx
-                + (ray['Qi_r'][0, 1] + ray['Qi_r'][1, 0]) * dx * dy
-                + ray['Qi_r'][1, 1] * dy * dy
+                ray['Qi_r'][0] * dx * dx
+                + ray['Qi_r'][1] * dx * dy
+                + ray['Qi_r'][2] * dy * dy
             )
             quad_i = (
-                ray['Qi_i'][0, 0] * dx * dx
-                + (ray['Qi_i'][0, 1] + ray['Qi_i'][1, 0]) * dx * dy
-                + ray['Qi_i'][1, 1] * dy * dy
+                ray['Qi_i'][0] * dx * dx
+                + ray['Qi_i'][1] * dx * dy
+                + ray['Qi_i'][2] * dy * dy
             )
 
             s_real = ray['pl'] + linear + 0.5 * quad_r
             s_imag = 0.5 * quad_i
 
-            atten = math.exp(-k[beam_idx] * s_imag)
-            phase = k[beam_idx] * s_real
+            atten = math.exp(-ray['k'] * s_imag)
+            phase = ray['k'] * s_real
             c = math.cos(phase)
             s = math.sin(phase)
 
@@ -206,15 +206,17 @@ def _beam_field_cuda_opt(x_det, y_det, rays, k, out_r, out_i):
 
 
 rays_type = np.dtype([
-    ('Qi_r', np.float32, (2,2)),
-    ('Qi_i', np.float32, (2,2)),
+    ('Qi_r', np.float32, (3,)),  # packed: (0,0), (0,1)+(1,0), (1,1)
+    ('Qi_i', np.float32, (3,)),
     ('amp', np.complex64),
     ('pl', np.float64),
     ('r', np.float32, (2,)),
     ('dr', np.float32, (2,)),
-#     ('k', np.float32),
+    ('k', np.float32),
+    ('PADDING', np.float32),
 ])
 
+assert rays_type.itemsize == 64
 
 def evaluate_gaussians_cuda_gpu_kernel_wrapper_opt(gaussian_ray, grid):
     r, dr, amp, pl, Q_inv, k = _prepare_gaussian_params(gaussian_ray)
@@ -229,7 +231,7 @@ def evaluate_gaussians_cuda_gpu_kernel_wrapper_opt(gaussian_ray, grid):
 
     d_x    = cuda.to_device(x_det)
     d_y    = cuda.to_device(y_det)
-    d_k    = cuda.to_device(np.asarray(k,   dtype=np.float32))
+    # d_k    = cuda.to_device(np.asarray(k,   dtype=np.float32))
     # d_r    = cuda.to_device(np.asarray(r,   dtype=np.float32))
     # d_dr   = cuda.to_device(np.asarray(dr,  dtype=np.float32))
     # d_amp  = cuda.to_device(np.asarray(amp, dtype=np.complex64))
@@ -238,12 +240,13 @@ def evaluate_gaussians_cuda_gpu_kernel_wrapper_opt(gaussian_ray, grid):
     # d_Qi_i = cuda.to_device(np.ascontiguousarray(Qi.imag, dtype=np.float32))
 
     rays = np.zeros(dtype=rays_type, shape=(n_beams,))
-    rays['Qi_r'] = Qi.real
-    rays['Qi_i'] = Qi.imag
+    rays['Qi_r'] = np.array([Qi.real[:, 0, 0], Qi.real[:, 0, 1] + Qi.real[:, 1, 0], Qi.real[:, 1, 1]]).T
+    rays['Qi_i'] = np.array([Qi.imag[:, 0, 0], Qi.imag[:, 0, 1] + Qi.imag[:, 1, 0], Qi.imag[:, 1, 1]]).T
     rays['r'] = r
     rays['dr'] = dr
     rays['amp'] = amp
     rays['pl'] = pl
+    rays['k'] = k
 
     d_rays = cuda.to_device(rays)
 
@@ -253,7 +256,7 @@ def evaluate_gaussians_cuda_gpu_kernel_wrapper_opt(gaussian_ray, grid):
     blocks = (math.ceil(n_pix / _OPT_TPB_PIX), math.ceil(n_beams / _OPT_TPB_BEAM),)
     t0 = time.time()
     _beam_field_cuda_opt[blocks, (_OPT_TPB_PIX, 1)](
-        d_x, d_y, d_rays, d_k, d_out_r, d_out_i
+        d_x, d_y, d_rays, d_out_r, d_out_i
     )
     res = (d_out_r.get() + 1j * d_out_i.get()).reshape(grid.shape)
     t1 = time.time()
@@ -283,8 +286,8 @@ if __name__ == "__main__":
         aperture_radius=W/4,
         waist=2e-8
     )
-    print(rays_in.x.size)
-    print(rays_in.x.size * Nx * Ny)
+    print(f"number of rays: {rays_in.x.size}")
+    print(f"rays x Nx x Ny: {rays_in.x.size * Nx * Ny}")
     rays_in = rays_in.to_vector()
 
     r, dr, amp, pathlength, Q_inv, k = _prepare_gaussian_params(rays_in)
@@ -296,12 +299,12 @@ if __name__ == "__main__":
     t0 = time.time()
     res_opt = evaluate_gaussians_cuda_gpu_kernel_wrapper_opt(rays_in, grid)
     t1 = time.time()
-    print(t1-t0)
+    print(f"time w/ transfers: {t1-t0}")
 
     res = evaluate_gaussians_cuda_gpu_kernel_wrapper(rays_in, grid)
 
     from numpy.testing import assert_allclose
 
-    print(res.max(), res.min())
+    print(f"max={res.max()}, min={res.min()}")
 
     assert_allclose(res, res_opt, atol=5e-6)
