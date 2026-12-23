@@ -496,6 +496,30 @@ def test_gpu_flat_tangent_layout_matches_the_levels(order):
     assert np.isnan(jac(tangent_chunks=(8, (1, 0, 0, 0, 0, 0, 0, 0)), tangent_layout="flat")).any()
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("fn", [_chief_column_outputs, _mag_column_outputs])
+def test_gpu_value_chunks_match_one_scan(fn):
+    """``value_chunks``: the map from chief rays, chunk maps and their composition equals the one-scan map up to
+    rounding (here within 4e-13 of the largest entry, as the chunked Jacobian's own values: 4e-13), for chunk
+    counts that do and do not divide the steps; its derivative is the one-scan map's (bitwise), and with
+    ``tangent_chunks`` the option changes nothing."""
+    import temgym_core.axial_map as axial_map
+
+    if not axial_map.gpu_kernel_available():
+        pytest.skip("requires a verified Pallas GPU backend (JAX_PLATFORMS=cuda)")
+    assert axial_map._VALUE_CHUNKS is None
+    theta0 = jnp.array([0.2, -0.25])
+    values = lambda **kw: np.asarray(jax.jit(lambda t: fn(t, **kw))(theta0))
+    v_one = values()
+    scale = np.max(np.abs(v_one))
+    for n in (1, 7, 8):
+        np.testing.assert_allclose(values(value_chunks=n), v_one, rtol=0, atol=1e-12 * scale)
+    jac = lambda **kw: np.asarray(jax.jit(jax.jacfwd(lambda t: fn(t, **kw)))(theta0))
+    np.testing.assert_array_equal(jac(value_chunks=8), jac())
+    tc = (8, 2)
+    np.testing.assert_array_equal(jac(tangent_chunks=tc, value_chunks=8), jac(tangent_chunks=tc))
+
+
 def test_activity_only_reports_the_probe_counts():
     """``tangent_chunks=(n, m, on_activity, True)``: the per-chunk counts of a full call, and zeros (nothing
     integrated) for the values and derivatives."""

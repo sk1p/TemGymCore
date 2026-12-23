@@ -1986,6 +1986,41 @@ def _chunked_tangent_rule(chunk_map, rate, exps_tuple, n_chunks, n_active, on_ac
     return rule
 
 
+# Value maps (no tangent_chunks, GPU kernels) in this many chunks of steps, read while tracing (None: one scan). The
+# one-kernel integrator carries every (bundle, jet direction) pair through all steps: a serial chain as long as the
+# section, in few one-warp programs. In chunks: the chief rays first (four components a step instead of the jets'
+# 16), then every chunk's map around them side by side, then their composition (the tangent rule's primal path).
+# Equal up to rounding. Derivatives of such a map are those of the one-scan map. Titan L3 saved calls (8 chunks,
+# interleaved): lower value maps 2.35 -> 1.54 ms, lit-bundle call (its value scan heads the critical chain)
+# 8.73 -> 7.77 ms; 4, 6, 12, 16, 32 chunks slower; within 5e-15 of the one-scan values relative to each output's
+# largest entry. The default of em_multi_ray_map's ``value_chunks``.
+_VALUE_CHUNKS: int | None = None
+
+
+def _chunked_values(full_map, chunk_map, rate, exps_tuple, n_chunks):
+    """``full_map(chiefs, h_all, sc_all, scales)`` evaluated in ``n_chunks`` chunks of steps (:data:`_VALUE_CHUNKS`);
+    its derivative is ``full_map``'s."""
+    cs = jnp.asarray([_COMPOSITION_LENGTH_M, _COMPOSITION_LENGTH_M, 1.0, 1.0], dtype=jnp.float64)
+
+    @jax.custom_jvp
+    def values(chiefs, h_all, sc_all, scales):
+        n_st = h_all.shape[0]
+        n_ch = min(n_chunks, n_st)
+        chunk_len = -(-n_st // n_ch)
+        extra = n_ch * chunk_len - n_st  # zero-length steps, which leave the rays alone
+        h_c = jnp.pad(h_all, (0, extra)).reshape(n_ch, chunk_len)
+        sc_c = jnp.pad(sc_all, ((0, extra), (0, 0), (0, 0)), mode="edge").reshape(n_ch, chunk_len, *sc_all.shape[1:])
+        starts = _chief_trajectory(chiefs, h_all, sc_all, rate)[np.arange(n_ch) * chunk_len]
+        maps = jax.vmap(lambda c0, hh, ss: chunk_map(c0, hh, ss, cs))(starts, h_c, sc_c)
+        return _compose_maps(maps, scales, exps_tuple)
+
+    @values.defjvp
+    def values_jvp(primals, tangents):
+        return jax.jvp(full_map, primals, tangents)
+
+    return values
+
+
 def section_ray_map(
     z_start,
     z_end,
@@ -2247,6 +2282,7 @@ def em_multi_ray_map(
     contract_lens: bool = False,
     chief_order_up: str | None = None,
     tangent_layout: str = "levels",
+    value_chunks: int | None = None,
 ) -> jnp.ndarray:
     """Expand ``B`` chief rays ``y0_chiefs`` (shape ``(B, 4)``) across ``[z_start, z_end]`` simultaneously.
 
@@ -2337,6 +2373,11 @@ def em_multi_ray_map(
         kernel for all of them (the one-kernel integrator, orders up to ``_TANGENT_KERNEL_MAX_ORDER``) —
         instead of one copy of the chunk integration per distinct reservation (``"levels"``). The same
         tangents; ignored where it does not apply.
+    value_chunks : int, optional
+        Without ``tangent_chunks`` and with the GPU kernels: the map in this many chunks of steps (the chief
+        rays first, then every chunk's map around them side by side, then their composition) instead of one
+        scan through all steps; equal up to rounding, derivatives those of the one-scan map. ``None``:
+        :data:`_VALUE_CHUNKS`. Ignored with ``compose_steps``.
     """
     require_x64("em_multi_ray_map")
     if tangent_layout not in ("levels", "flat"):
@@ -2663,10 +2704,13 @@ def em_multi_ray_map(
         )
         return map_via_loop, map_via_kernels, map_via_tangent_kernel, map_via_stage_kernels, map_via_one_kernel
 
-    map_via_loop, map_via_kernels, map_via_tangent_kernel, map_via_stage_kernels, _ = order_maps(order, dirs, pinvs, exps_tuple)
+    map_via_loop, map_via_kernels, map_via_tangent_kernel, map_via_stage_kernels, map_via_one_kernel = order_maps(order, dirs, pinvs, exps_tuple)
 
     if tangent_chunks is None and not (kernels and compose_steps):
         if kernels:
+            n_vc = _VALUE_CHUNKS if value_chunks is None else value_chunks
+            if n_vc:
+                return _chunked_values(map_via_kernels, map_via_one_kernel, rate_soa, exps_tuple, n_vc)(y0_arr, h_flat, sc_flat, scales)
             return map_via_kernels(y0_arr, h_flat, sc_flat, scales)  # has its own tangent rule (the loop)
         return map_via_loop(y0_arr, h_flat, sc_flat, scales)
 
@@ -2829,6 +2873,7 @@ def tilted_bundle_ray_maps(
     contract_lens: bool = False,
     chief_order_up: str | None = None,
     tangent_layout: str = "levels",
+    value_chunks: int | None = None,
 ) -> jnp.ndarray:
     """Expand ``B`` local Taylor maps around ``y0_base`` tilted by arbitrary angular kicks ``slope_kicks_xy``.
 
@@ -2840,7 +2885,7 @@ def tilted_bundle_ray_maps(
         Angular kicks ``(dx/dz, dy/dz)`` added to ``y0_base`` for each bundle (e.g. ``(0, 0)``
         plus diffracted reflections from :class:`~temgym_core.components.BraggSample`). If ``None``,
         expands a single bundle at ``y0_base``.
-    n_steps, drift_unenergised, pad_steps, contract_lens, chief_order_up, tangent_layout
+    n_steps, drift_unenergised, pad_steps, contract_lens, chief_order_up, tangent_layout, value_chunks
         Forwarded to :func:`em_multi_ray_map`; see there and :func:`em_step_budget`.
     n_dirs : int, optional
         Number of Taylor-jet directions; see :func:`em_multi_ray_map`.
@@ -2880,6 +2925,7 @@ def tilted_bundle_ray_maps(
         contract_lens=contract_lens,
         chief_order_up=chief_order_up,
         tangent_layout=tangent_layout,
+        value_chunks=value_chunks,
     )
 
 
