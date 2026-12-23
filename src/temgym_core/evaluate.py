@@ -237,6 +237,29 @@ def normal_interval_probability(lower, upper):
     return jnp.where(lower > 0, ndtr(-lower) - ndtr(-upper), ndtr(upper) - ndtr(lower))
 
 
+def _ndtr_both(x):
+    """``(ndtr(x), ndtr(-x))`` from one ``erf`` and one ``erfc``: the operations of ``jax.scipy.special.ndtr``
+    on ``x`` and on ``-x`` share them (``erf`` is odd, ``erfc`` takes ``|w|``), so both equal ndtr's values
+    bitwise (checked on the GPU, tails included)."""
+    half_sqrt_2 = 0.5 * np.sqrt(2.0)
+    w = x * half_sqrt_2
+    z = jnp.abs(w)
+    e, c = jax.lax.erf(w), jax.lax.erfc(z)
+    small = z < half_sqrt_2
+    pos = 0.5 * jnp.where(small, 1.0 + e, jnp.where(w > 0, 2.0 - c, c))
+    neg = 0.5 * jnp.where(small, 1.0 - e, jnp.where(w < 0, 2.0 - c, c))
+    return pos, neg
+
+
+def normal_edge_probabilities(edges):
+    """:func:`normal_interval_probability` of consecutive ``edges`` along the last axis,
+    ``(edges[..., :-1], edges[..., 1:])``, with the same values bitwise. Each edge is evaluated once
+    instead of four times (both ``where`` branches for both of its intervals): 2 instead of 8 ``erf``/``erfc``
+    per interval, the special functions dominating a local-stencil splat's profiles."""
+    pos, neg = _ndtr_both(edges)
+    return jnp.where(edges[..., :-1] > 0, neg[..., :-1] - neg[..., 1:], pos[..., 1:] - pos[..., :-1])
+
+
 def zero_phase(u, idx_x, idx_y):
     """Remove the uniform phase at array index (idx_x, idx_y)."""
     u_centre = u[idx_x, idx_y]
